@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -745,11 +746,38 @@ def test_cross_chat_notification_does_not_inherit_admin_command(monkeypatch):
     assert 'command="admin_announce"' not in recipient_event[1]
 
 
+def test_edited_bot_message_is_stamped_with_the_edit_time(monkeypatch):
+    recorded = []
+
+    async def fake_persist(user_id, content, bot):
+        recorded.append(content)
+
+    monkeypatch.setattr(telegram_history, "_persist_event", fake_persist)
+    # 改写返回的消息里 date 仍是原消息的发送时间，比如几分钟前发出的入群验证消息
+    message = _message(
+        text="🚫 新成员 已被封禁。",
+        chat=SimpleNamespace(id=123, type="private", title=None),
+        date=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    before = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
+
+    async def run_recording():
+        await telegram_history._record_bot_message(object(), message)
+        await telegram_history._record_bot_message(object(), message, edited=True)
+
+    asyncio.run(run_recording())
+
+    sent, edited = recorded
+    assert 'timestamp="2026-01-01 00:00:00"' in sent
+    edited_at = re.search(r'timestamp="([^"]+)"', edited).group(1)
+    assert datetime.strptime(edited_at, "%Y-%m-%d %H:%M:%S") >= before
+
+
 @pytest.mark.slow
 def test_send_and_record_does_not_record_failed_telegram_send(monkeypatch):
     recorded = []
 
-    async def fake_record(bot, message):
+    async def fake_record(bot, message, *, edited=False):
         recorded.append(message)
 
     monkeypatch.setattr(telegram_history, "_record_bot_message", fake_record)

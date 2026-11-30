@@ -65,7 +65,7 @@ def api(monkeypatch):
             }
         return True
 
-    async def skip_recording(bot, message):
+    async def skip_recording(bot, message, *, edited=False):
         return None
 
     monkeypatch.setattr(ExtBot, "_do_post", fake_do_post)
