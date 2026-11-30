@@ -589,7 +589,7 @@ def _redact_displayed_message(
     return redacted_message, changed
 
 
-async def _record_bot_message(bot: Any, message: Any) -> None:
+async def _record_bot_message(bot: Any, message: Any, *, edited: bool = False) -> None:
     if _CAPTURE_SUPPRESSED.get() or not message:
         return
 
@@ -618,7 +618,8 @@ async def _record_bot_message(bot: Any, message: Any) -> None:
     content = format_bot_event(
         chat_type=chat_type,
         chat_title=(getattr(chat, "title", None) or "").strip() or None,
-        timestamp=_format_timestamp(getattr(message, "date", None)),
+        # 改写返回的消息里 date 仍是原消息的发送时间；改写发生在现在，和按钮点击一样取本机时间
+        timestamp=_format_timestamp(None if edited else getattr(message, "date", None)),
         origin=context.origin,
         event=context.event,
         displayed_message=displayed_message,
@@ -694,9 +695,9 @@ async def _record_callback_answer(
 class HistoryTrackingExtBot(GuestReplyExtBot):
     """记录成功发送到 Telegram 的可见 Bot 消息；guest 回复的改写在 `GuestReplyExtBot`。"""
 
-    async def _send_and_record(self, operation: Any) -> Any:
+    async def _send_and_record(self, operation: Any, *, edited: bool = False) -> Any:
         result = await operation
-        await _record_bot_message(self, result)
+        await _record_bot_message(self, result, edited=edited)
         return result
 
     async def send_message(self, *args: Any, **kwargs: Any) -> Any:
@@ -718,11 +719,13 @@ class HistoryTrackingExtBot(GuestReplyExtBot):
         return await self._send_and_record(super().send_voice(*args, **kwargs))
 
     async def edit_message_text(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._send_and_record(super().edit_message_text(*args, **kwargs))
+        return await self._send_and_record(
+            super().edit_message_text(*args, **kwargs), edited=True
+        )
 
     async def edit_message_caption(self, *args: Any, **kwargs: Any) -> Any:
         return await self._send_and_record(
-            super().edit_message_caption(*args, **kwargs)
+            super().edit_message_caption(*args, **kwargs), edited=True
         )
 
     async def answer_callback_query(self, *args: Any, **kwargs: Any) -> bool:
