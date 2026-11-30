@@ -41,6 +41,12 @@ PTB handler（concurrent_updates 有界）
 这与命令由用户亲自发出时一致。旧实现经由 `run_coroutine_threadsafe` 恰好得到了空上下文，这里显式保持。
 `tests/test_telegram_command_tool.py::test_delegated_command_runs_in_a_clean_history_context` 钉住它。
 
+**job 的上下文。** APScheduler 在 `run_once` 这类调用唤醒调度器时拷贝当时的 contextvars，之后整条定时器链上的 job
+都跑在这份拷贝里：handler 里排一个 job，之后所有 job（包括启动时挂上的周期任务）都会带着那个 update 的历史来源，
+bot 在同一个群里发出、改写的消息就记进那个人的个人历史。所以 `create_application` 用 `FreshContextJobQueue`
+（`app/bot_app.py`）：每个 job 在 `contextvars.Context()` 里运行。job 在群里发出、改写的消息只进群聊历史，
+发到私聊的照常记进收件人的个人历史。`tests/test_runtime_lifecycle.py::test_a_job_does_not_inherit_the_context_of_the_update_that_woke_the_scheduler` 钉住它。
+
 ## 准入
 
 准入在 `features/conversation/handlers.py`，状态在 `core/admission.py`。所有拒绝都发生在**一轮对话开始之前**，

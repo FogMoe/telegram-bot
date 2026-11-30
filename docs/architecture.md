@@ -25,7 +25,7 @@ app → core
 
 | 文件 | 职责 |
 |---|---|
-| `bot_app.py` | 构建 Application，挂 `post_init` / `post_stop`；`create_application` 接受显式的 `settings` 与预构建的 `bot`，见「配置注入」 |
+| `bot_app.py` | 构建 Application，挂 `post_init` / `post_stop`；job 在空的 contextvars 里运行（`FreshContextJobQueue`，见 [runtime.md](runtime.md)）；`create_application` 接受显式的 `settings` 与预构建的 `bot`，见「配置注入」 |
 | `handler_registry.py` | 注册顺序的唯一来源（`REGISTRATION_STEPS`） |
 | `handler_groups.py` | 按功能分组调用各 feature 的 `setup_*`，不实现业务 |
 | `error_handler.py` | 全局错误回复，属于运行时而非某个功能；日志与回复的脱敏规则见 [sensitive-data.md](sensitive-data.md) |

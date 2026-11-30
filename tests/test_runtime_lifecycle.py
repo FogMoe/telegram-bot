@@ -1,7 +1,9 @@
 """运行时的启动与关停顺序：准入、后台任务、HTTP 客户端、线程适配器、数据库引擎。"""
 
 import asyncio
+import contextvars
 import time
+from types import SimpleNamespace
 
 import pytest
 from telegram.ext import Application
@@ -264,6 +266,36 @@ def test_concurrent_updates_are_bounded_by_the_configured_value():
     )
 
     assert application.concurrent_updates == 48
+
+
+@pytest.mark.slow
+def test_application_runs_jobs_in_a_fresh_context():
+    application = bot_app.create_application(
+        config.AppSettings.from_values(TELEGRAM_BOT_TOKEN="123:abc"),
+        bot=HistoryTrackingExtBot(token="123:abc"),
+    )
+
+    assert isinstance(application.job_queue, bot_app.FreshContextJobQueue)
+
+
+_PROBE: contextvars.ContextVar[str] = contextvars.ContextVar("probe", default="fresh")
+
+
+def test_a_job_does_not_inherit_the_context_of_the_update_that_woke_the_scheduler():
+    """APScheduler 把唤醒它时的 contextvars 带进之后所有 job；job 不能带着某个 update 的历史来源运行。"""
+    seen = []
+
+    class FakeJob:
+        async def run(self, application):
+            seen.append(_PROBE.get())
+
+    async def scheduled_from_an_update():
+        _PROBE.set("admin's update in the group")
+        await bot_app.FreshContextJobQueue.job_callback(SimpleNamespace(application=None), FakeJob())
+
+    asyncio.run(scheduled_from_an_update())
+
+    assert seen == ["fresh"]
 
 
 def test_the_default_concurrent_updates_leave_headroom_above_the_turn_capacity():

@@ -1,7 +1,10 @@
+import asyncio
+import contextvars
 import logging
+from typing import Any
 
 from telegram import Update
-from telegram.ext import Application, ApplicationBuilder
+from telegram.ext import Application, ApplicationBuilder, Job, JobQueue
 from telegram.request import HTTPXRequest
 
 from fogmoe_telegram_bot.core import config
@@ -33,6 +36,23 @@ class BotApplication(Application):  # type: ignore[type-arg]
     async def stop(self) -> None:
         runtime_lifecycle.begin_shutdown()
         await super().stop()
+
+
+class FreshContextJobQueue(JobQueue):  # type: ignore[type-arg]
+    """每个 job 都在全新的 `contextvars` 上下文里运行。
+
+    APScheduler 在 `run_once` 这类调用唤醒调度器时拷贝当时的 contextvars，之后整条定时器链上的 job 都跑在
+    这份拷贝里：某个 handler 排了一个 job，之后所有 job（包括启动时挂上的周期任务）都带着那个 update 的
+    历史来源，job 在同一个群里发出、改写的消息（验证超时、X 同步推文等）就会记进那个人的个人历史。
+    job 不属于任何 update，从空上下文开始。
+    """
+
+    @staticmethod
+    async def job_callback(job_queue: "JobQueue[Any]", job: "Job[Any]") -> None:
+        await asyncio.get_running_loop().create_task(
+            JobQueue.job_callback(job_queue, job),
+            context=contextvars.Context(),
+        )
 
 
 async def _post_init(application) -> None:
@@ -83,6 +103,7 @@ def create_application(
         ApplicationBuilder()
         .application_class(BotApplication)
         .bot(bot if bot is not None else _build_bot())
+        .job_queue(FreshContextJobQueue())
         .concurrent_updates(config.TELEGRAM_CONCURRENT_UPDATES)
         .post_init(_post_init)
         .post_stop(_post_stop)
