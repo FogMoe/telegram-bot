@@ -1,20 +1,24 @@
-"""垃圾信息过滤的展示：帮助菜单与按钮，以及由业务结果生成的回复与警告文案。
+"""垃圾信息过滤的展示：帮助菜单与按钮，以及由业务结果生成的回复与警告文案，包括白名单命令的回复。
 
-只依赖 Telegram 的按钮类型和 `operations.spam_control` 的结果类型，不碰数据库、不发消息；
-发送与编辑由适配层（`spam_control.py`）负责。
+只依赖 Telegram 的按钮类型和 `operations.spam_control`、`operations.spam_whitelist` 的结果类型，不碰数据库、不发消息；
+发送与编辑由适配层（`spam_control.py`、`spam_whitelist.py`）负责。
 """
 
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from fogmoe_telegram_bot.features.moderation import spam_strikes
 from fogmoe_telegram_bot.features.moderation.spam_ai import operations as spam_ai_operations
 
+from .operations import spam_whitelist as whitelist_rules
 from .operations.spam_control import AddKeywordResult, AddKeywordStatus, DeleteKeywordResult
+from .operations.spam_whitelist import AddStatus as WhitelistStatus
 from .repositories.spam_keywords import SpamKeyword
+from .repositories.spam_whitelist import WhitelistEntry
 
 # 「查看更多功能」按钮的回调数据；注册的 pattern 是 `^spam_help$`。
 CALLBACK_HELP = "spam_help"
@@ -39,12 +43,18 @@ HELP_TEXT = (
     "/spam ai on - 开启 AI 识别\n"
     "/spam ai off - 暂停 AI 识别\n"
     f"/spam ai renew - 续费 {spam_ai_operations.PERIOD_DAYS} 天\n\n"
+    "<b>白名单：</b>\n"
+    "/spam whitelist - 查看白名单\n"
+    "/spam whitelist add &lt;用户ID&gt; - 加入白名单（也可以回复对方的消息发送）\n"
+    "/spam whitelist del &lt;用户ID&gt; - 移出白名单（也可以回复对方的消息发送）\n\n"
     "<b>注意事项：</b>\n"
     "• 启用链接过滤后，所有包含链接的消息将被自动删除\n"
     "• 启用@提及过滤后，所有包含@用户名的消息将被自动删除\n"
     "• 每个群组最多可设置10个自定义垃圾词\n"
     "• 有自定义垃圾词时，全局垃圾词库将不生效\n"
-    "• 管理员发送的消息不会被检测\n"
+    "• 管理员和白名单里的成员发送的消息不会被检测；"
+    f"每个群组的白名单最多 {whitelist_rules.MAX_MEMBERS} 人\n"
+    "• 消息被删后的警告下面有「加入白名单」按钮，误删时管理员可以一键把对方加入白名单\n"
     "• 图片和视频的说明文字、消息下面按钮上的文字和链接也会被检测\n"
     f"• {spam_strikes.WINDOW_TEXT}因自定义垃圾词或 AI 识别被删除 {spam_strikes.STRIKES_TO_KICK} 条消息的成员会被移出群组，"
     f"{spam_strikes.BAN_SECONDS // 3600} 小时内无法重新加入（需要机器人有封禁成员的权限）；全局垃圾词库命中只警告\n"
@@ -72,7 +82,10 @@ HELP_TEXT_PLAIN = (
     "AI 识别（付费，可单独开启）：\n"
     "/spam ai - 查看 AI 识别状态\n"
     "/spam ai on/off - 开启/暂停 AI 识别\n"
-    f"/spam ai renew - 续费 {spam_ai_operations.PERIOD_DAYS} 天\n"
+    f"/spam ai renew - 续费 {spam_ai_operations.PERIOD_DAYS} 天\n\n"
+    "白名单（名单里的成员不检测）：\n"
+    "/spam whitelist - 查看白名单\n"
+    "/spam whitelist add/del <用户ID> - 加入/移出白名单（也可以回复对方的消息发送）\n"
 )
 
 LINKS_USAGE = "设置链接过滤的正确格式是：\n/spam links on - 开启链接过滤\n/spam links off - 关闭链接过滤"
@@ -90,6 +103,27 @@ ADD_USAGE = (
 )
 DEL_USAGE = "删除自定义垃圾词的正确格式是：\n/spam del <垃圾词>"
 BAD_OPTION = "参数错误。请使用 on 或 off。"
+
+# 白名单：纯文本
+WHITELIST_USAGE = (
+    "白名单里的成员和管理员一样，发的消息不经过垃圾信息过滤（链接、@提及、垃圾词和 AI 识别都不检查）。\n\n"
+    "/spam whitelist - 查看白名单\n"
+    "/spam whitelist add - 回复一条消息发送，把发送者加入白名单\n"
+    "/spam whitelist add <用户ID> - 按用户 ID 加入白名单\n"
+    "/spam whitelist del - 回复一条消息发送，把发送者移出白名单\n"
+    "/spam whitelist del <用户ID> - 按用户 ID 移出白名单"
+)
+WHITELIST_BAD_ID = "用户 ID 是一串数字，可以在 /spam whitelist 的列表里找到；也可以直接回复对方的消息发送命令。"
+WHITELIST_NOT_PERSON = (
+    "这条消息不是成员以个人身份发的（频道、匿名管理员或机器人），白名单只记个人。"
+    "请回复对方本人发的消息，或者写用户 ID。"
+)
+WHITELIST_BOT = "这是机器人账号，不需要加入白名单：机器人发的消息本来就不检测，访客 bot 的回复按 @ 它的成员算。"
+WHITELIST_FULL = (
+    f"白名单最多 {whitelist_rules.MAX_MEMBERS} 人，已经满了。请先用 /spam whitelist del 移出一些。"
+)
+# 白名单列表里的名字最多显示这么多个字
+WHITELIST_NAME_CHARS = 32
 
 # Markdown
 ENABLED_TEXT = "垃圾信息过滤功能已 ***开启***。我将自动删除可能的垃圾消息并发出警告。"
@@ -148,6 +182,47 @@ def keyword_list_text(keywords: list[SpamKeyword]) -> str:
     lines.append("\n使用 /spam add <垃圾词> 添加垃圾词")
     lines.append("使用 /spam del <垃圾词> 删除垃圾词")
     return "\n".join(lines)
+
+
+def whitelist_member_html(user_id: int, name: str | None) -> str:
+    """白名单里提到成员的写法：名字（加入时记下的）和点按就能复制的用户 ID。
+    不用提及链接，免得列表一发出去，名单里的人都被提醒一遍。"""
+    code = f"<code>{int(user_id)}</code>"
+    if not name:
+        return code
+    if len(name) > WHITELIST_NAME_CHARS:
+        name = name[: WHITELIST_NAME_CHARS - 1] + "…"
+    return f"{html.escape(name)}（{code}）"
+
+
+def whitelist_text(entries: Sequence[WhitelistEntry]) -> str:
+    """`/spam whitelist` 的回复（HTML）。"""
+    if not entries:
+        return f"本群的白名单是空的。\n\n{html.escape(WHITELIST_USAGE)}"
+    lines = [f"本群的白名单（{len(entries)}/{whitelist_rules.MAX_MEMBERS} 人），这些成员发的消息不经过垃圾信息过滤：\n"]
+    lines += [
+        f"{index}. {whitelist_member_html(entry.user_id, entry.user_name)}" for index, entry in enumerate(entries, 1)
+    ]
+    lines.append(html.escape("\n移出白名单：/spam whitelist del <用户ID>，或者回复对方的消息发送 /spam whitelist del"))
+    return "\n".join(lines)
+
+
+def whitelist_add_text(status: WhitelistStatus, user_id: int, name: str | None) -> str:
+    """`/spam whitelist add` 的回复（HTML）。"""
+    who = whitelist_member_html(user_id, name)
+    if status is WhitelistStatus.ADDED:
+        return f"已将 {who} 加入白名单，之后不再检测对方的消息。"
+    if status is WhitelistStatus.ALREADY_LISTED:
+        return f"{who} 已经在白名单里了。"
+    return html.escape(WHITELIST_FULL)
+
+
+def whitelist_remove_text(removed: bool, user_id: int, name: str | None) -> str:
+    """`/spam whitelist del` 的回复（HTML）。"""
+    who = whitelist_member_html(user_id, name)
+    if removed:
+        return f"已将 {who} 移出白名单，之后照常检测。"
+    return f"{who} 不在白名单里。"
 
 
 def link_warning(sender_html: str, link: str, count: int) -> str:

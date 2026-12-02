@@ -1,7 +1,7 @@
 """`/spam` 与群消息的垃圾信息过滤：Telegram 适配层。
 
 解析命令、检查管理员与机器人权限、删除消息并发出警告；开关、垃圾词与警告计数的规则在
-`operations/spam_control.py`，文案在 `spam_control_views.py`，AI 识别在 `spam_ai/`。
+`operations/spam_control.py`，文案在 `spam_control_views.py`，AI 识别在 `spam_ai/`，白名单在 `spam_whitelist.py`。
 """
 
 import logging
@@ -22,7 +22,7 @@ from telegram.ext import (
 from fogmoe_telegram_bot.core.command_cooldown import cooldown
 from fogmoe_telegram_bot.core.redaction import report_error
 from fogmoe_telegram_bot.features.moderation import spam_control_views as views
-from fogmoe_telegram_bot.features.moderation import spam_strikes
+from fogmoe_telegram_bot.features.moderation import spam_strikes, spam_whitelist
 from fogmoe_telegram_bot.features.moderation.operations import spam_control as spam_rules
 from fogmoe_telegram_bot.features.moderation.spam_ai import handlers as spam_ai_handlers
 from fogmoe_telegram_bot.features.moderation.spam_ai import operations as spam_ai_operations
@@ -88,6 +88,9 @@ async def toggle_spam_control(update: Update, context: ContextTypes.DEFAULT_TYPE
                 context.args[1:],
                 filter_enabled=await spam_rules.is_enabled(chat_id),
             )
+            return
+        if sub_command == "whitelist":
+            await spam_whitelist.whitelist_command(update, context, context.args[1:])
             return
 
     # 没有子命令或子命令不认识：切换总开关
@@ -273,7 +276,7 @@ async def _sender_is_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, use
 
 async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """群消息的过滤：总开关打开时链接、@提及、垃圾词依次检查，都没命中时交给 AI 识别；
-    总开关关着、单独开了 AI 识别的群只交给 AI。"""
+    总开关关着、单独开了 AI 识别的群只交给 AI。管理员和白名单里的成员发的消息都不检查。"""
     effective_message = update.message or update.edited_message
     if not effective_message or update.effective_chat.type not in ["group", "supergroup"]:
         return
@@ -293,6 +296,8 @@ async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_id = spam_strikes.sender_user(effective_message).id
     if await _sender_is_admin(context, chat_id, user_id):
+        return
+    if await spam_whitelist.sender_is_whitelisted(effective_message):
         return
     if not settings.enabled:
         await spam_ai_handlers.maybe_review(effective_message, context.bot)

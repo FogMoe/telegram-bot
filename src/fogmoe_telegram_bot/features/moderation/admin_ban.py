@@ -1,11 +1,12 @@
-"""管理员一键封禁：验证消息、垃圾信息警告和举报私聊上的「封禁」「解除封禁」按钮，以及警告上的「原文」按钮。
+"""管理员一键封禁：验证消息、垃圾信息警告和举报私聊上的「封禁」「解除封禁」按钮，以及警告上的「原文」「加入白名单」按钮。
 
 只有群主和能封禁成员的管理员能点。管理员手动封禁是永久的（自动处罚是 24 小时），封禁时一并删掉对方的加群消息；
 从举报私聊里封禁还会删掉被举报的消息，并在群里发移出公告。在群里的按钮上封禁时，改写那条消息本身，不另发公告。
 同一个人可能有好几个封禁按钮（每位管理员的私聊、每条警告各一个）：对方已经被封禁时不再封禁、不再发公告，只去掉按钮。
 「原文」用回调弹框显示被自动删除的消息，只有点的人看得到，也不记进对方的 AI 对话记录；原文在 `operations/deleted_messages.py`。
+「加入白名单」用于误删：之后不再检测对方的消息，警告后面记一句，按钮换成「移出白名单」，点错了可以马上撤销。
 
-按钮与文案在 `admin_ban_views.py`，封禁本身在 `spam_strikes.ban` / `spam_strikes.kick`。
+按钮与文案在 `admin_ban_views.py`，封禁本身在 `spam_strikes.ban` / `spam_strikes.kick`，白名单在 `spam_whitelist.py`。
 """
 
 from __future__ import annotations
@@ -19,12 +20,14 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import CallbackQueryHandler, ContextTypes
 
+from fogmoe_telegram_bot.core.redaction import log_exception
 from fogmoe_telegram_bot.core.telegram_history import suppress_telegram_history
 from fogmoe_telegram_bot.features.moderation import admin_ban_views as views
-from fogmoe_telegram_bot.features.moderation import spam_strikes
+from fogmoe_telegram_bot.features.moderation import spam_control_views, spam_strikes, spam_whitelist
 from fogmoe_telegram_bot.features.moderation.admin_ban_views import AdminAction
 from fogmoe_telegram_bot.features.moderation.operations import deleted_messages, verify_game
 from fogmoe_telegram_bot.features.moderation.operations import member_verify as verification
+from fogmoe_telegram_bot.features.moderation.operations.spam_whitelist import AddStatus
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,12 @@ async def admin_ban_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await query.answer(views.original_popup(original), show_alert=True)
         return
 
+    if action.kind == "trust":
+        await _trust(query, context.bot, action)
+        return
+    if action.kind == "untrust":
+        await _untrust(query, action)
+        return
     if action.kind == "unban":
         await _apply(query, context.bot, action)
         return
@@ -175,18 +184,74 @@ async def _apply(query: Any, bot: Any, action: AdminAction) -> None:
 
     await query.answer()
     text, keyboard = result
+    await _edit(query, text, keyboard)
+
+
+async def _edit(query: Any, text: str, keyboard: InlineKeyboardMarkup | None) -> None:
+    """改写按钮所在的消息；失败只记日志，操作本身已经生效。"""
     try:
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=NO_PREVIEW)
     except TelegramError as exc:
-        logger.warning("更新封禁按钮所在的消息失败: %s", exc)
+        logger.warning("更新管理员按钮所在的消息失败: %s", exc)
+
+
+async def _edit_keyboard(query: Any, keyboard: InlineKeyboardMarkup | None) -> None:
+    try:
+        await query.edit_message_reply_markup(reply_markup=keyboard)
+    except TelegramError as exc:
+        logger.info("更新管理员按钮失败: %s", exc)
+
+
+async def _trust(query: Any, bot: Any, action: AdminAction) -> None:
+    """警告上的「加入白名单」：警告后面记一句，按钮换成「移出白名单」，原有的「原文」留着。
+    别人已经加过时只弹框说明、换按钮；名单满了时保留原来的按钮。"""
+    message = query.message
+    name = spam_whitelist.display_name(await spam_whitelist.lookup_user(bot, action.chat_id, action.user_id))
+    try:
+        status = await spam_whitelist.trust(action.chat_id, action.user_id, added_by=query.from_user.id, name=name)
+    except Exception as exc:
+        # 数据库异常里带着 SQL 参数（对方的名字），经 log_exception 脱敏后再记
+        log_exception(logger, f"加入白名单失败（群 {action.chat_id}，用户 {action.user_id}）", exc)
+        await query.answer(views.WHITELIST_FAILED, show_alert=True)
+        return
+    if status is AddStatus.LIMIT_REACHED:
+        await query.answer(spam_control_views.WHITELIST_FULL, show_alert=True)
+        return
+    keyboard = views.trusted_keyboard(action.chat_id, action.user_id, views.view_button_of(message.reply_markup))
+    if status is AddStatus.ALREADY_LISTED:
+        await query.answer(views.ALREADY_TRUSTED, show_alert=True)
+        await _edit_keyboard(query, keyboard)
+        return
+    await query.answer()
+    await _edit(query, f"{message.text_html}\n\n{views.trusted_line(query.from_user.mention_html())}", keyboard)
+
+
+async def _untrust(query: Any, action: AdminAction) -> None:
+    """「移出白名单」：警告后面记一句，按钮恢复成封禁和加入白名单（点错白名单时还能接着封禁）。"""
+    message = query.message
+    try:
+        removed = await spam_whitelist.untrust(action.chat_id, action.user_id)
+    except Exception as exc:
+        log_exception(logger, f"移出白名单失败（群 {action.chat_id}，用户 {action.user_id}）", exc)
+        await query.answer(views.WHITELIST_FAILED, show_alert=True)
+        return
+    keyboard = views.person_keyboard(action.chat_id, action.user_id, views.view_button_of(message.reply_markup))
+    if not removed:
+        await query.answer(views.NOT_TRUSTED, show_alert=True)
+        await _edit_keyboard(query, keyboard)
+        return
+    await query.answer()
+    await _edit(query, f"{message.text_html}\n\n{views.untrusted_line(query.from_user.mention_html())}", keyboard)
 
 
 async def _already_banned(query: Any, bot: Any, action: AdminAction) -> None:
-    """对方已经被封禁（别的管理员、别的按钮或自动处罚先处理了）：不再封禁，群里也不再发公告，只去掉这个按钮。
-    举报私聊里的按钮照样删掉被举报的消息。"""
+    """对方已经被封禁（别的管理员、别的按钮或自动处罚先处理了）：不再封禁，群里也不再发公告，只去掉这个按钮
+    （警告上的「加入白名单」也一并去掉）。举报私聊里的按钮照样删掉被举报的消息。"""
     message = query.message
     basic_group = is_basic_group(action.chat_id)
-    remaining = views.without_button(message.reply_markup, query.data)
+    remaining = views.without_button(
+        message.reply_markup, query.data, views.trust_data(action.chat_id, action.user_id)
+    )
     try:
         if message.chat.type != "private":
             await query.answer(views.already_banned_popup(basic_group), show_alert=True)
