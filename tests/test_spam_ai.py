@@ -19,6 +19,10 @@ from fogmoe_telegram_bot.features.moderation import (
 )
 from fogmoe_telegram_bot.features.moderation.operations import deleted_messages, join_messages
 from fogmoe_telegram_bot.features.moderation.operations import spam_control as spam_rules
+from fogmoe_telegram_bot.features.moderation.operations import spam_whitelist as whitelist_rules
+from fogmoe_telegram_bot.features.moderation.repositories import (
+    spam_whitelist as whitelist_repository,
+)
 from fogmoe_telegram_bot.features.moderation.repositories.spam_settings import SpamSettings
 from fogmoe_telegram_bot.features.moderation.spam_ai import handlers, judge, operations
 from fogmoe_telegram_bot.features.moderation.spam_ai.operations import PayResult, PayStatus
@@ -46,6 +50,23 @@ class Recorder:
 
 
 NOW = datetime(2026, 10, 7, 12, 0)
+
+
+# 白名单里的（群, 用户）；消息过滤读白名单时用它代替数据库
+WHITELISTED: set[tuple[int, int]] = set()
+
+
+@pytest.fixture(autouse=True)
+def _whitelist(monkeypatch):
+    async def list_user_ids(chat_id, *, connection=None):
+        return [user_id for chat, user_id in WHITELISTED if chat == chat_id]
+
+    monkeypatch.setattr(whitelist_repository, "list_user_ids", list_user_ids)
+    WHITELISTED.clear()
+    whitelist_rules._cache.clear()
+    yield
+    WHITELISTED.clear()
+    whitelist_rules._cache.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -489,6 +510,14 @@ def buttons(markup):
     return [button.callback_data for row in markup.inline_keyboard for button in row]
 
 
+# 能处罚到个人的警告：看原文、封禁，以及加入白名单
+PERSON_WARNING_BUTTONS = [
+    admin_ban_views.view_data(-100, 55),
+    admin_ban_views.ban_data(-100, 7),
+    admin_ban_views.trust_data(-100, 7),
+]
+
+
 def penalize(bot, msg):
     asyncio.run(
         spam_strikes.penalize(
@@ -510,9 +539,9 @@ def test_the_third_strike_kicks_and_bans_for_a_day(monkeypatch):
     assert "这是第 1 次警告，1 小时内满 3 次将被移出群组。如果是误判" in bot.sent[0]
     assert "这是第 2 次警告" in bot.sent[1]
     assert bot.sent[2].startswith("🚫") and "24 小时内无法重新加入" in bot.sent[2]
-    # 警告和公告都不显示名字；警告下面带管理员看原文和封禁的按钮，移出公告下面只有看原文
+    # 警告和公告都不显示名字；警告下面带管理员看原文、封禁和加入白名单的按钮，移出公告下面只有看原文
     assert all("小美" not in text and "tg://user?id=7" in text for text in bot.sent)
-    assert buttons(bot.markups[0]) == [admin_ban_views.view_data(-100, 55), admin_ban_views.ban_data(-100, 7)]
+    assert buttons(bot.markups[0]) == PERSON_WARNING_BUTTONS
     assert buttons(bot.markups[2]) == [admin_ban_views.view_data(-100, 55)]
     assert deleted_messages.ORIGINALS.get(-100, 55) == "加我领福利"
     (chat_id, user_id, until), = bot.bans
@@ -983,7 +1012,7 @@ def test_a_global_word_list_hit_only_warns(monkeypatch):
     assert "&lt;博彩&gt;</tg-spoiler>，已被自动删除。\n这是第" in bot.sent[0]
     assert "移出群组" in bot.sent[0] and bot.bans == []
     assert "小美" not in bot.sent[0] and '<a href="tg://user?id=7">该用户</a>' in bot.sent[0]
-    assert buttons(bot.markups[0]) == [admin_ban_views.view_data(-100, 55), admin_ban_views.ban_data(-100, 7)]
+    assert buttons(bot.markups[0]) == PERSON_WARNING_BUTTONS
     assert deleted_messages.ORIGINALS.get(-100, 55) == "来玩博彩"
 
 
@@ -1020,6 +1049,67 @@ def test_with_the_filter_off_admins_are_not_sent_to_the_ai(monkeypatch):
     asyncio.run(spam_control.process_message(group_message_update(message(text="大家好")), context))
 
     assert ai.calls == []
+
+
+def test_whitelisted_members_skip_the_keywords_and_the_ai(monkeypatch):
+    punish, ai = stub_filter(monkeypatch, keyword_hit=True)
+    stub_settings(monkeypatch, block_links=True, block_mentions=True)
+    WHITELISTED.add((-100, 7))
+    bot = FakeBot()
+
+    asyncio.run(
+        spam_control.process_message(
+            group_message_update(message(text="来玩博彩 https://spam.example @spammer")), filter_context(bot)
+        )
+    )
+
+    assert bot.deleted == [] and bot.sent == []
+    assert punish.calls == [] and ai.calls == []
+
+
+def test_with_the_filter_off_whitelisted_members_are_not_sent_to_the_ai(monkeypatch):
+    punish, ai = stub_filter(monkeypatch, keyword_hit=False, enabled=False)
+    monkeypatch.setattr(handlers, "is_running", Recorder(result=True))
+    WHITELISTED.add((-100, 7))
+
+    asyncio.run(spam_control.process_message(group_message_update(message(text="大家好")), filter_context(FakeBot())))
+
+    assert ai.calls == []
+
+
+def test_the_whitelist_is_per_group_and_per_person(monkeypatch):
+    punish, ai = stub_filter(monkeypatch, keyword_hit=True)
+    WHITELISTED.update({(-200, 7), (-100, 8)})  # 别的群里的同一个人、本群里的另一个人
+    bot = FakeBot()
+
+    asyncio.run(spam_control.process_message(group_message_update(message(text="来玩博彩")), filter_context(bot)))
+
+    assert bot.deleted == [55] and len(punish.calls) == 1
+
+
+def test_a_guest_bot_reply_is_whitelisted_through_the_member_who_called_it(monkeypatch):
+    stub_settings(monkeypatch, block_links=True)
+    WHITELISTED.add((-100, 7))
+    bot = FakeBot()
+
+    with pytest.raises(ApplicationHandlerStop):
+        asyncio.run(spam_control.process_bot_message(group_message_update(guest_reply()), filter_context(bot)))
+
+    assert bot.deleted == [] and bot.sent == []
+
+
+def test_messages_sent_as_a_channel_are_never_whitelisted(monkeypatch):
+    # 以频道身份发言时 from_user 是 Telegram 共用的频道账号，不能借某个人的白名单放行
+    stub_settings(monkeypatch, block_links=True)
+    channel_account = SimpleNamespace(id=136817688, is_bot=True, full_name="Channel", username="Channel_Bot")
+    WHITELISTED.add((-100, channel_account.id))
+    bot = FakeBot()
+    msg = message(text="https://spam.example", from_user=channel_account, sender_chat=SimpleNamespace(title="某频道"))
+    context = SimpleNamespace(bot=bot, chat_data={"is_admin:-100:136817688": False, "is_admin:-100:136817688_expire": float("inf")})
+
+    asyncio.run(spam_control.process_message(group_message_update(msg), context))
+
+    assert bot.deleted == [55]
 
 
 def test_groups_with_nothing_on_skip_the_admin_lookup(monkeypatch):
@@ -1229,7 +1319,7 @@ def test_a_guest_bot_ad_is_filtered_as_the_callers_message_and_goes_no_further(m
     assert bot.deleted == [55]
     assert "<tg-spoiler>https://spam.example/shop</tg-spoiler>" in bot.sent[0]
     assert admin_ban_views.neutral_mention(7) in bot.sent[0]
-    assert buttons(bot.markups[0]) == [admin_ban_views.view_data(-100, 55), admin_ban_views.ban_data(-100, 7)]
+    assert buttons(bot.markups[0]) == PERSON_WARNING_BUTTONS
     assert deleted_messages.ORIGINALS.get(-100, 55) == "全网最大海外机房号商\n海外账户自助购买网站"
 
 
