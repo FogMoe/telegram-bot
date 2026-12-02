@@ -1,10 +1,12 @@
 """管理员一键封禁、看原文与加入白名单：回调数据、权限、群里与私聊里按按钮的效果、加群消息与被删原文的记录（不连网络、不连数据库）。"""
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
@@ -601,6 +603,27 @@ def test_a_whitelist_that_cannot_take_the_member_keeps_the_buttons(monkeypatch, 
     assert query.edit_message_text.calls == [] and query.edit_message_reply_markup.calls == []
     # 没加进去，处罚次数照算
     assert spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID) == 2
+
+
+@pytest.mark.parametrize(
+    ("data", "markup"),
+    [
+        (views.trust_data(CHAT_ID, SPAMMER_ID), views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID)),
+        (views.untrust_data(CHAT_ID, SPAMMER_ID), trusted_markup()),
+    ],
+    ids=["trust", "untrust"],
+)
+def test_database_errors_are_logged_without_the_sql_parameters(monkeypatch, caplog, data, markup):
+    # 数据库异常里带着 SQL 参数（对方的名字），不能原样进日志
+    error = OperationalError("INSERT INTO group_spam_whitelist ...", (CHAT_ID, SPAMMER_ID, "小美的秘密名字", ADMIN_ID), None)
+    stub_whitelist(monkeypatch, error=error)
+
+    with caplog.at_level(logging.ERROR, logger=admin_ban.logger.name):
+        query = press(FakeBot(), data, markup=markup)
+
+    assert query.answer.calls == [((views.WHITELIST_FAILED,), {"show_alert": True})]
+    assert "小美的秘密名字" not in caplog.text
+    assert "OperationalError" in caplog.text and "[redacted]" in caplog.text
 
 
 def test_undoing_a_whitelist_brings_back_the_ban_and_whitelist_buttons(monkeypatch):

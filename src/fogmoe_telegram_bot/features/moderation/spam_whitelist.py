@@ -41,14 +41,19 @@ async def untrust(chat_id: int, user_id: int) -> bool:
     return await whitelist.remove_member(chat_id, user_id)
 
 
-async def member_name(bot: Any, chat_id: int, user_id: int) -> str | None:
-    """成员现在的名字，记进白名单列表里显示；读不到时返回 None，不影响加入。"""
+async def lookup_user(bot: Any, chat_id: int, user_id: int) -> Any:
+    """成员的 Telegram 账号（现在的名字、是不是机器人）；读不到时返回 None，不影响加入。"""
     try:
         member = await bot.get_chat_member(chat_id, user_id)
     except TelegramError as exc:
-        logger.info("读取成员名字失败（群 %s，用户 %s）: %s", chat_id, user_id, exc)
+        logger.info("读取成员资料失败（群 %s，用户 %s）: %s", chat_id, user_id, exc)
         return None
-    return getattr(getattr(member, "user", None), "full_name", None) or None
+    return getattr(member, "user", None)
+
+
+def display_name(user: Any) -> str | None:
+    """白名单列表里显示的名字；没读到账号时为 None。"""
+    return getattr(user, "full_name", None) or None
 
 
 async def sender_is_whitelisted(message: Any) -> bool:
@@ -90,13 +95,19 @@ async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             await message.reply_text(views.whitelist_text(entries), parse_mode=ParseMode.HTML)
             return
 
-        name: str | None
+        name: str | None = None
         if len(args) > 1:
             user_id = parse_user_id(args[1])
             if user_id is None:
                 await message.reply_text(views.WHITELIST_BAD_ID)
                 return
-            name = await member_name(context.bot, chat_id, user_id) if action == "add" else None
+            if action == "add":
+                # 机器人永远对不上白名单（见 sender_is_whitelisted），加进去只会白占名额；移出不查，旧记录照样能删
+                user = await lookup_user(context.bot, chat_id, user_id)
+                if getattr(user, "is_bot", False):
+                    await message.reply_text(views.WHITELIST_BOT)
+                    return
+                name = display_name(user)
         else:
             replied = replied_message(message)
             if replied is None:

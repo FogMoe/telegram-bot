@@ -7,6 +7,7 @@
 - 名单只管自动过滤，不影响 /report 举报。
 
 消息路径上每条消息都要问一次，所以每个群的名单在进程内存里缓存 `CACHE_SECONDS` 秒，本进程里的修改立即作废缓存。
+读的时候正好有修改提交的，读到的可能是改之前的名单，不写进缓存，下一条消息再读。
 读取失败时沿用缓存里的旧名单，没有旧名单就当作空名单照常过滤；失败不写缓存，下一条消息再读。
 """
 
@@ -75,9 +76,13 @@ async def list_members(chat_id: int) -> list[WhitelistEntry]:
 
 # {chat_id: (读取时刻, 名单里的用户 id)}
 _cache: dict[int, tuple[float, frozenset[int]]] = {}
+# 本进程提交过几次修改。修改很少，不分群：读的过程中任何群改过名单，这次读到的都不进缓存
+_writes = 0
 
 
 def forget(chat_id: int) -> None:
+    global _writes
+    _writes += 1
     _cache.pop(chat_id, None)
 
 
@@ -86,12 +91,14 @@ async def _whitelisted_ids(chat_id: int) -> frozenset[int]:
     cached = _cache.get(chat_id)
     if cached is not None and now - cached[0] < CACHE_SECONDS:
         return cached[1]
+    writes_before = _writes
     try:
         user_ids = frozenset(await spam_whitelist.list_user_ids(chat_id))
     except Exception as exc:
         log_exception(logger, f"读取群 {chat_id} 的白名单失败", exc, include_traceback=False)
         return cached[1] if cached is not None else frozenset()
-    _cache[chat_id] = (now, user_ids)
+    if _writes == writes_before:
+        _cache[chat_id] = (now, user_ids)
     return user_ids
 
 

@@ -169,6 +169,35 @@ def test_changes_in_this_process_take_effect_at_once(monkeypatch, change):
     assert len(reads.calls) == 2
 
 
+def test_a_read_that_overlaps_a_change_is_not_cached(monkeypatch):
+    # 消息路径上的读取拿到旧名单之后、写进缓存之前，管理员加了人：旧名单不能留在缓存里
+    Repository(monkeypatch)
+    reads = []
+    release = asyncio.Event()
+
+    async def list_user_ids(chat_id, *, connection=None):
+        reads.append(chat_id)
+        if len(reads) == 1:
+            await release.wait()
+            return [7]  # 改之前的名单
+        return [7, 8]
+
+    monkeypatch.setattr(repository, "list_user_ids", list_user_ids)
+
+    async def scenario():
+        in_flight = asyncio.create_task(rules.is_whitelisted(CHAT_ID, 8))
+        await asyncio.sleep(0)  # 读取已经开始
+        await rules.add_member(CHAT_ID, 8, user_name=None, added_by=ADMIN_ID)
+        release.set()
+        return await in_flight, await rules.is_whitelisted(CHAT_ID, 8)
+
+    overlapping, next_message = asyncio.run(scenario())
+
+    assert overlapping is False  # 和修改同时到达的那条消息按旧名单算
+    assert next_message is True
+    assert len(reads) == 2
+
+
 def test_a_failed_read_keeps_the_old_list_and_retries_on_the_next_message(monkeypatch):
     reads = stub_reads(monkeypatch, errors=[RuntimeError("db down"), RuntimeError("db down")])
     rules._cache[CHAT_ID] = (time.monotonic() - rules.CACHE_SECONDS - 1, frozenset({7}))
@@ -250,16 +279,18 @@ def member_message(*, user_id=7, is_bot=False, sender_chat=None, forum_topic_cre
 
 
 class FakeBot:
-    def __init__(self, name="小美", lookup_error=None):
+    def __init__(self, name="小美", lookup_error=None, is_bot=False):
         self.name = name
         self.lookup_error = lookup_error
+        self.is_bot = is_bot
         self.lookups = []
 
     async def get_chat_member(self, chat_id, user_id):
         self.lookups.append((chat_id, user_id))
         if self.lookup_error:
             raise self.lookup_error
-        return SimpleNamespace(status="member", user=SimpleNamespace(id=user_id, full_name=self.name))
+        user = SimpleNamespace(id=user_id, full_name=self.name, is_bot=self.is_bot)
+        return SimpleNamespace(status="member", user=user)
 
 
 def run_command(*args, reply_to=None, bot=None, edited=False):
@@ -318,6 +349,20 @@ def test_adding_by_id_looks_up_the_name_when_it_can(monkeypatch, bot, name):
     assert bot.lookups == [(CHAT_ID, 123456789)]
     assert calls.adds.calls == [((CHAT_ID, 123456789), {"user_name": name, "added_by": ADMIN_ID})]
     assert replies[0][0][0] == views.whitelist_add_text(AddStatus.ADDED, 123456789, name)
+
+
+def test_bots_are_refused_by_id_but_can_still_be_removed(monkeypatch):
+    # 机器人永远对不上白名单，加进去只会白占名额；以前存进去的照样能按 ID 删掉
+    calls = stub_operations(monkeypatch)
+    bot = FakeBot(name="Utility Bot", is_bot=True)
+
+    added = run_command("add", "900", bot=bot)
+    removed = run_command("del", "900", bot=bot)
+
+    assert added == [((views.WHITELIST_BOT,), {})]
+    assert calls.adds.calls == []
+    assert calls.removes.calls == [((CHAT_ID, 900), {})]
+    assert "已将" in removed[0][0][0]
 
 
 def test_a_full_list_keeps_the_strikes(monkeypatch):

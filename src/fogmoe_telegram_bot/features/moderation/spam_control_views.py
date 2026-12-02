@@ -118,6 +118,7 @@ WHITELIST_NOT_PERSON = (
     "这条消息不是成员以个人身份发的（频道、匿名管理员或机器人），白名单只记个人。"
     "请回复对方本人发的消息，或者写用户 ID。"
 )
+WHITELIST_BOT = "这是机器人账号，不需要加入白名单：机器人发的消息本来就不检测，访客 bot 的回复按 @ 它的成员算。"
 WHITELIST_FULL = (
     f"白名单最多 {whitelist_rules.MAX_MEMBERS} 人，已经满了。请先用 /spam whitelist del 移出一些。"
 )

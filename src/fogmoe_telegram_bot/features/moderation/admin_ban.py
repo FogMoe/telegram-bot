@@ -20,6 +20,7 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import CallbackQueryHandler, ContextTypes
 
+from fogmoe_telegram_bot.core.redaction import log_exception
 from fogmoe_telegram_bot.core.telegram_history import suppress_telegram_history
 from fogmoe_telegram_bot.features.moderation import admin_ban_views as views
 from fogmoe_telegram_bot.features.moderation import spam_control_views, spam_strikes, spam_whitelist
@@ -205,11 +206,12 @@ async def _trust(query: Any, bot: Any, action: AdminAction) -> None:
     """警告上的「加入白名单」：警告后面记一句，按钮换成「移出白名单」，原有的「原文」留着。
     别人已经加过时只弹框说明、换按钮；名单满了时保留原来的按钮。"""
     message = query.message
-    name = await spam_whitelist.member_name(bot, action.chat_id, action.user_id)
+    name = spam_whitelist.display_name(await spam_whitelist.lookup_user(bot, action.chat_id, action.user_id))
     try:
         status = await spam_whitelist.trust(action.chat_id, action.user_id, added_by=query.from_user.id, name=name)
-    except Exception:
-        logger.exception("加入白名单失败（群 %s，用户 %s）", action.chat_id, action.user_id)
+    except Exception as exc:
+        # 数据库异常里带着 SQL 参数（对方的名字），经 log_exception 脱敏后再记
+        log_exception(logger, f"加入白名单失败（群 {action.chat_id}，用户 {action.user_id}）", exc)
         await query.answer(views.WHITELIST_FAILED, show_alert=True)
         return
     if status is AddStatus.LIMIT_REACHED:
@@ -229,8 +231,8 @@ async def _untrust(query: Any, action: AdminAction) -> None:
     message = query.message
     try:
         removed = await spam_whitelist.untrust(action.chat_id, action.user_id)
-    except Exception:
-        logger.exception("移出白名单失败（群 %s，用户 %s）", action.chat_id, action.user_id)
+    except Exception as exc:
+        log_exception(logger, f"移出白名单失败（群 {action.chat_id}，用户 {action.user_id}）", exc)
         await query.answer(views.WHITELIST_FAILED, show_alert=True)
         return
     keyboard = views.person_keyboard(action.chat_id, action.user_id, views.view_button_of(message.reply_markup))
