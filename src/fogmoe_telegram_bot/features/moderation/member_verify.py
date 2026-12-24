@@ -4,7 +4,7 @@
 `operations/member_verify.py`，出题与判题在 `operations/verify_game.py`，文案与按钮在 `member_verify_views.py`。
 群里的消息不显示新成员的名字（广告号的名字本身就是广告）；验证没通过时删掉加群消息，机器人移出成员产生的
 系统消息也删掉；欢迎消息换成说明（已被移出、验证前离开了群组），`NOTICE_SECONDS` 秒后再删掉。
-欢迎消息上的管理员封禁按钮由 `admin_ban.py` 处理。
+欢迎消息上的管理员封禁按钮验证通过后仍保留，由 `admin_ban.py` 处理。
 """
 
 import logging
@@ -332,7 +332,7 @@ async def pass_verification(query, bot, chat_id, user_id, message_id):
     # 已经解除禁言：之后改消息、弹框失败都只记一笔，不再放回这一轮
     verify_game.GAMES.drop(chat_id, user_id, message_id)
     try:
-        await query.edit_message_text(views.PASSED_TEXT)
+        await query.edit_message_text(views.PASSED_TEXT, reply_markup=views.passed_keyboard(chat_id, user_id))
     except Exception as e:
         print(f"编辑验证消息出错: {e}")
     await answer_alert(query, views.PASSED_ALERT)

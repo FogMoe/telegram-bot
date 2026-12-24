@@ -98,6 +98,11 @@ def game_keyboard(chat_id: int, user_id: int, game: Game) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(rows)
 
 
+def passed_keyboard(chat_id: int, user_id: int) -> InlineKeyboardMarkup:
+    """验证通过后只留管理员封禁：广告号也可能通过验证。"""
+    return InlineKeyboardMarkup([[admin_ban_views.ban_button(chat_id, user_id)]])
+
+
 # ---------------------------------------------------------------------------
 # 群消息（HTML）与弹框
 # ---------------------------------------------------------------------------
