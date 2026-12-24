@@ -83,6 +83,8 @@ uv run alembic upgrade head
   详见 [job-recovery.md](job-recovery.md) 的「升级时正在进行的游戏」。旧版本发出的下注与选择按钮升级后失效。
 - **0022 `group_x_feeds`。** 新建 `group_x_feeds`（群组的 X 账号同步与开通记录），不改动已有表。
 - **0023 `group_spam_ai`。** 新建 `group_spam_ai`（群组 AI 垃圾识别的有效期与到期提醒）和 `group_spam_ai_members`（成员已通过检查的消息条数），不改动已有表。
+- **0024 `group_spam_whitelist`。** 新建 `group_spam_whitelist`（垃圾信息过滤的白名单，每个群、每个成员一行），不改动已有表。
+  新版本的消息过滤会读这张表，读不到时照常过滤（当作白名单是空的），但 `/spam whitelist` 与警告上的「加入白名单」按钮会报错，所以先迁移、再启动新版本。
 
 0018 删除的是旧哈希。先部署会写入 Argon2id 的代码，再执行 0018；否则迁移之后用旧代码设置的 SHA-256 哈希会再次留在库里。
 
@@ -165,6 +167,7 @@ uv run alembic upgrade head
 | `0021_game_state` | `gamble_rounds`、`gamble_bets`、`rps_games` | — |
 | `0022_group_x_feeds` | `group_x_feeds` | — |
 | `0023_group_spam_ai` | `group_spam_ai`、`group_spam_ai_members` | — |
+| `0024_group_spam_whitelist` | `group_spam_whitelist` | — |
 
 ## 离线 SQL
 

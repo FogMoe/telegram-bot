@@ -1,18 +1,22 @@
-"""管理员一键封禁与看原文：回调数据、权限、群里与私聊里按按钮的效果、加群消息与被删原文的记录（不连网络、不连数据库）。"""
+"""管理员一键封禁、看原文与加入白名单：回调数据、权限、群里与私聊里按按钮的效果、加群消息与被删原文的记录（不连网络、不连数据库）。"""
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
 from fogmoe_telegram_bot.core import telegram_history
-from fogmoe_telegram_bot.features.moderation import admin_ban, spam_strikes
+from fogmoe_telegram_bot.features.moderation import admin_ban, spam_control_views, spam_strikes
 from fogmoe_telegram_bot.features.moderation import admin_ban_views as views
 from fogmoe_telegram_bot.features.moderation.operations import deleted_messages, join_messages
 from fogmoe_telegram_bot.features.moderation.operations import member_verify as verification
+from fogmoe_telegram_bot.features.moderation.operations import spam_whitelist as whitelist_rules
+from fogmoe_telegram_bot.features.moderation.operations.spam_whitelist import AddStatus
 
 CHAT_ID = -100123
 SPAMMER_ID = 7
@@ -41,6 +45,7 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(spam_strikes.spam_ai_operations, "forget_member", Recorder())
     monkeypatch.setattr(verification, "find_round_message", Recorder(result=None))
     monkeypatch.setattr(verification, "claim_round", Recorder(result=True))
+    monkeypatch.setattr(spam_strikes, "TRACKER", spam_strikes.StrikeTracker(spam_strikes.STRIKE_WINDOW_SECONDS))
 
 
 def admin(status="administrator", restrict=True):
@@ -134,6 +139,8 @@ def test_callback_data_round_trips_and_rejects_garbage():
         "unban", CHAT_ID, 7, until=1_800_000_000
     )
     assert views.parse_action(views.view_data(CHAT_ID, 55)) == views.AdminAction("view", CHAT_ID, 0, message_id=55)
+    assert views.parse_action(views.trust_data(CHAT_ID, 7)) == views.AdminAction("trust", CHAT_ID, 7)
+    assert views.parse_action(views.untrust_data(CHAT_ID, 7)) == views.AdminAction("untrust", CHAT_ID, 7)
     for data in (
         None,
         "mod:ban:x:1:2",
@@ -142,6 +149,9 @@ def test_callback_data_round_trips_and_rejects_garbage():
         "mod:view:x:1",
         "mod:view:1",
         "mod:view:1:2:3",
+        "mod:trust:1",
+        "mod:trust:1:2:3",
+        "mod:untrust:x:7",
         "verify_7",
         "rpt:ban:1:2:3",
     ):
@@ -149,6 +159,21 @@ def test_callback_data_round_trips_and_rejects_garbage():
     assert len(views.ban_data(-1001234567890, 2**40, 2**31)) <= 64
     assert len(views.unban_data(-1001234567890, 2**40, 1_800_000_000)) <= 64
     assert len(views.view_data(-1001234567890, 2**31)) <= 64
+    assert len(views.untrust_data(-1001234567890, 2**52)) <= 64
+
+
+def rows(keyboard):
+    return [[button.callback_data for button in row] for row in keyboard.inline_keyboard]
+
+
+def test_warnings_about_a_person_offer_the_whitelist_on_its_own_row():
+    # 三个按钮挤在一行，手机上文字显示不全
+    assert rows(views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID)) == [
+        [views.view_data(CHAT_ID, 55), views.ban_data(CHAT_ID, SPAMMER_ID)],
+        [views.trust_data(CHAT_ID, SPAMMER_ID)],
+    ]
+    # 以频道身份发的消息没有可以处罚、也没有可以加入白名单的个人
+    assert rows(views.warning_keyboard(CHAT_ID, 55, None)) == [[views.view_data(CHAT_ID, 55)]]
 
 
 def test_mentions_in_the_group_never_show_the_name():
@@ -217,13 +242,23 @@ def test_buttons_that_are_not_on_the_message_are_ignored():
     assert bot.bans == []
 
 
-@pytest.mark.parametrize("data", [views.ban_data(CHAT_ID, SPAMMER_ID), views.view_data(CHAT_ID, 55)], ids=["ban", "view"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        views.ban_data(CHAT_ID, SPAMMER_ID),
+        views.view_data(CHAT_ID, 55),
+        views.trust_data(CHAT_ID, SPAMMER_ID),
+        views.untrust_data(CHAT_ID, SPAMMER_ID),
+    ],
+    ids=["ban", "view", "trust", "untrust"],
+)
 @pytest.mark.parametrize(
     "clicker",
     [admin(restrict=False), admin(status="member"), admin(status="restricted")],
     ids=["admin-without-ban-rights", "member", "restricted"],
 )
-def test_only_the_owner_or_admins_who_can_ban_may_press(clicker, data):
+def test_only_the_owner_or_admins_who_can_ban_may_press(monkeypatch, clicker, data):
+    calls = stub_whitelist(monkeypatch)
     deleted_messages.ORIGINALS.record(CHAT_ID, 55, "加我领福利")
     bot = FakeBot(clicker=clicker)
 
@@ -231,6 +266,7 @@ def test_only_the_owner_or_admins_who_can_ban_may_press(clicker, data):
 
     assert query.answer.calls == [((views.NOT_ALLOWED,), {"show_alert": True})]
     assert bot.bans == [] and query.edit_message_text.calls == []
+    assert calls.adds.calls == [] and calls.removes.calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +433,7 @@ def test_a_report_notice_for_a_banned_user_keeps_the_link_when_the_message_stays
     assert [button.text for button in keyboard.inline_keyboard[0]] == ["查看消息"]
 
 
-def test_a_warning_about_a_banned_user_only_loses_its_ban_button():
+def test_a_warning_about_a_banned_user_loses_its_ban_and_whitelist_buttons():
     bot = FakeBot(target_status="kicked")
 
     query = press(bot, views.ban_data(CHAT_ID, SPAMMER_ID), markup=views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID))
@@ -405,7 +441,7 @@ def test_a_warning_about_a_banned_user_only_loses_its_ban_button():
     assert query.answer.calls == [(("对方此前已被封禁，不用重复操作。",), {"show_alert": True})]
     assert bot.bans == [] and query.edit_message_text.calls == []
     (), kwargs = query.edit_message_reply_markup.calls[0]
-    assert [button.text for button in kwargs["reply_markup"].inline_keyboard[0]] == [views.VIEW_LABEL]
+    assert rows(kwargs["reply_markup"]) == [[views.view_data(CHAT_ID, 55)]]
 
 
 def test_someone_who_left_is_still_banned_except_in_basic_groups():
@@ -479,3 +515,144 @@ def test_a_failed_unban_keeps_the_buttons():
 
     assert query.answer.calls == [((views.UNBAN_FAILED,), {"show_alert": True})]
     assert query.edit_message_text.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 加入与移出白名单
+# ---------------------------------------------------------------------------
+
+
+def stub_whitelist(monkeypatch, *, add=AddStatus.ADDED, removed=True, error=None):
+    adds = Recorder(result=add, errors=[error])
+    removes = Recorder(result=removed, errors=[error])
+    monkeypatch.setattr(whitelist_rules, "add_member", adds)
+    monkeypatch.setattr(whitelist_rules, "remove_member", removes)
+    return SimpleNamespace(adds=adds, removes=removes)
+
+
+def trusted_markup():
+    return views.trusted_keyboard(CHAT_ID, SPAMMER_ID, views.view_button(CHAT_ID, 55))
+
+
+TRUSTED_ROWS = [[views.view_data(CHAT_ID, 55), views.untrust_data(CHAT_ID, SPAMMER_ID)]]
+WARNING_ROWS = [
+    [views.view_data(CHAT_ID, 55), views.ban_data(CHAT_ID, SPAMMER_ID)],
+    [views.trust_data(CHAT_ID, SPAMMER_ID)],
+]
+
+
+def test_whitelisting_from_a_warning_records_the_member_and_offers_an_undo(monkeypatch):
+    calls = stub_whitelist(monkeypatch)
+    spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID)
+    spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID)
+    bot = FakeBot()
+    bot.target.user = SimpleNamespace(full_name="小美")
+
+    query = press(bot, views.trust_data(CHAT_ID, SPAMMER_ID), markup=views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID))
+
+    assert calls.adds.calls == [((CHAT_ID, SPAMMER_ID), {"user_name": "小美", "added_by": ADMIN_ID})]
+    # 管理员认定是误删：之前的处罚次数清零，下一次重新从第 1 次算
+    assert spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID) == 1
+    text, keyboard = edited(query)
+    assert text == "⚠️ 注意: 警告\n\n✅ 已被 <b>管理员</b> 加入白名单，之后不再检测对方的消息。"
+    assert rows(keyboard) == TRUSTED_ROWS
+    assert bot.bans == [] and bot.group_posts == []
+
+
+def test_a_name_that_cannot_be_read_does_not_stop_the_whitelisting(monkeypatch):
+    calls = stub_whitelist(monkeypatch)
+
+    class Bot(FakeBot):
+        async def get_chat_member(self, chat_id, user_id):
+            if user_id == SPAMMER_ID:
+                raise BadRequest("User not found")
+            return await super().get_chat_member(chat_id, user_id)
+
+    query = press(Bot(), views.trust_data(CHAT_ID, SPAMMER_ID), markup=views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID))
+
+    assert calls.adds.calls == [((CHAT_ID, SPAMMER_ID), {"user_name": None, "added_by": ADMIN_ID})]
+    assert rows(edited(query)[1]) == TRUSTED_ROWS
+
+
+def test_whitelisting_someone_already_listed_only_swaps_the_buttons(monkeypatch):
+    stub_whitelist(monkeypatch, add=AddStatus.ALREADY_LISTED)
+
+    query = press(FakeBot(), views.trust_data(CHAT_ID, SPAMMER_ID), markup=views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID))
+
+    assert query.answer.calls == [((views.ALREADY_TRUSTED,), {"show_alert": True})]
+    assert query.edit_message_text.calls == []
+    (), kwargs = query.edit_message_reply_markup.calls[0]
+    assert rows(kwargs["reply_markup"]) == TRUSTED_ROWS
+
+
+@pytest.mark.parametrize(
+    ("stub", "popup"),
+    [
+        ({"add": AddStatus.LIMIT_REACHED}, spam_control_views.WHITELIST_FULL),
+        ({"error": RuntimeError("db down")}, views.WHITELIST_FAILED),
+    ],
+    ids=["full", "db-error"],
+)
+def test_a_whitelist_that_cannot_take_the_member_keeps_the_buttons(monkeypatch, stub, popup):
+    stub_whitelist(monkeypatch, **stub)
+    spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID)
+
+    query = press(FakeBot(), views.trust_data(CHAT_ID, SPAMMER_ID), markup=views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID))
+
+    assert query.answer.calls == [((popup,), {"show_alert": True})]
+    assert query.edit_message_text.calls == [] and query.edit_message_reply_markup.calls == []
+    # 没加进去，处罚次数照算
+    assert spam_strikes.TRACKER.record(CHAT_ID, SPAMMER_ID) == 2
+
+
+@pytest.mark.parametrize(
+    ("data", "markup"),
+    [
+        (views.trust_data(CHAT_ID, SPAMMER_ID), views.warning_keyboard(CHAT_ID, 55, SPAMMER_ID)),
+        (views.untrust_data(CHAT_ID, SPAMMER_ID), trusted_markup()),
+    ],
+    ids=["trust", "untrust"],
+)
+def test_database_errors_are_logged_without_the_sql_parameters(monkeypatch, caplog, data, markup):
+    # 数据库异常里带着 SQL 参数（对方的名字），不能原样进日志
+    error = OperationalError("INSERT INTO group_spam_whitelist ...", (CHAT_ID, SPAMMER_ID, "小美的秘密名字", ADMIN_ID), None)
+    stub_whitelist(monkeypatch, error=error)
+
+    with caplog.at_level(logging.ERROR, logger=admin_ban.logger.name):
+        query = press(FakeBot(), data, markup=markup)
+
+    assert query.answer.calls == [((views.WHITELIST_FAILED,), {"show_alert": True})]
+    assert "小美的秘密名字" not in caplog.text
+    assert "OperationalError" in caplog.text and "[redacted]" in caplog.text
+
+
+def test_undoing_a_whitelist_brings_back_the_ban_and_whitelist_buttons(monkeypatch):
+    # 点错了白名单（本来想点封禁）：撤销之后还能接着封禁
+    calls = stub_whitelist(monkeypatch)
+
+    query = press(FakeBot(), views.untrust_data(CHAT_ID, SPAMMER_ID), markup=trusted_markup(), text_html="⚠️ 注意: 警告")
+
+    assert calls.removes.calls == [((CHAT_ID, SPAMMER_ID), {})]
+    text, keyboard = edited(query)
+    assert text == "⚠️ 注意: 警告\n\n↩️ 已被 <b>管理员</b> 移出白名单，之后照常检测。"
+    assert rows(keyboard) == WARNING_ROWS
+
+
+def test_undoing_for_someone_no_longer_listed_only_swaps_the_buttons(monkeypatch):
+    stub_whitelist(monkeypatch, removed=False)
+
+    query = press(FakeBot(), views.untrust_data(CHAT_ID, SPAMMER_ID), markup=trusted_markup())
+
+    assert query.answer.calls == [((views.NOT_TRUSTED,), {"show_alert": True})]
+    assert query.edit_message_text.calls == []
+    (), kwargs = query.edit_message_reply_markup.calls[0]
+    assert rows(kwargs["reply_markup"]) == WARNING_ROWS
+
+
+def test_a_failed_undo_keeps_the_buttons(monkeypatch):
+    stub_whitelist(monkeypatch, error=RuntimeError("db down"))
+
+    query = press(FakeBot(), views.untrust_data(CHAT_ID, SPAMMER_ID), markup=trusted_markup())
+
+    assert query.answer.calls == [((views.WHITELIST_FAILED,), {"show_alert": True})]
+    assert query.edit_message_text.calls == [] and query.edit_message_reply_markup.calls == []

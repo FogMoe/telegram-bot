@@ -1,4 +1,5 @@
 """管理员一键封禁的展示：按钮与回调数据、群里提到成员时不显示名字的写法、按完按钮后的文案。
+警告上的「加入白名单」「移出白名单」按钮也在这里。
 
 只依赖 Telegram 的按钮类型，不发消息；按钮的处理在 `admin_ban.py`。
 """
@@ -13,6 +14,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 CALLBACK_PREFIX = "mod"
 BAN_LABEL = "🚫 封禁（管理员）"
 VIEW_LABEL = "👁 原文（管理员）"
+TRUST_LABEL = "✅ 加入白名单（管理员）"
+UNTRUST_LABEL = "移出白名单"
 
 STALE_BUTTON = "这个按钮已失效。"
 UNBAN_EXPIRED = "封禁已经到期，这个按钮不再有效。"
@@ -23,6 +26,9 @@ BAN_IN_PROGRESS = "正在处理，请稍候。"
 UNBAN_FAILED = "⚠️ 解除封禁失败，请在群里手动处理。"
 ORIGINAL_GONE = "原文已经不在了：只保存 24 小时，机器人重启后也会清空。"
 ORIGINAL_EMPTY = "这条消息没有文字内容。"
+ALREADY_TRUSTED = "对方已经在白名单里了。"
+NOT_TRUSTED = "对方已经不在白名单里了。"
+WHITELIST_FAILED = "⚠️ 操作失败，请稍后再试。"
 
 
 def neutral_mention(user_id: int, label: str = "该用户") -> str:
@@ -37,7 +43,7 @@ def neutral_mention(user_id: int, label: str = "该用户") -> str:
 
 @dataclass(frozen=True, slots=True)
 class AdminAction:
-    kind: str  # "ban"、"unban" 或 "view"
+    kind: str  # "ban"、"unban"、"view"、"trust"（加入白名单）或 "untrust"（移出白名单）
     chat_id: int
     user_id: int  # view：0，看原文不针对哪个人
     message_id: int | None = None  # ban：一并删除的消息；view：被删掉的那条消息
@@ -56,22 +62,33 @@ def view_data(chat_id: int, message_id: int) -> str:
     return f"{CALLBACK_PREFIX}:view:{chat_id}:{message_id}"
 
 
+def trust_data(chat_id: int, user_id: int) -> str:
+    return f"{CALLBACK_PREFIX}:trust:{chat_id}:{user_id}"
+
+
+def untrust_data(chat_id: int, user_id: int) -> str:
+    return f"{CALLBACK_PREFIX}:untrust:{chat_id}:{user_id}"
+
+
 def parse_action(data: str | None) -> AdminAction | None:
     parts = (data or "").split(":")
-    if len(parts) == 4 and parts[:2] == [CALLBACK_PREFIX, "view"]:
-        try:
-            return AdminAction("view", int(parts[2]), 0, message_id=int(parts[3]))
-        except ValueError:
-            return None
-    if len(parts) != 5 or parts[0] != CALLBACK_PREFIX or parts[1] not in ("ban", "unban"):
+    if len(parts) < 2 or parts[0] != CALLBACK_PREFIX:
         return None
+    kind = parts[1]
     try:
-        chat_id, user_id, extra = int(parts[2]), int(parts[3]), int(parts[4])
+        numbers = [int(part) for part in parts[2:]]
     except ValueError:
         return None
-    if parts[1] == "ban":
-        return AdminAction("ban", chat_id, user_id, message_id=extra or None)
-    return AdminAction("unban", chat_id, user_id, until=extra)
+    if kind == "view" and len(numbers) == 2:
+        return AdminAction("view", numbers[0], 0, message_id=numbers[1])
+    if kind in ("trust", "untrust") and len(numbers) == 2:
+        return AdminAction(kind, numbers[0], numbers[1])
+    if kind in ("ban", "unban") and len(numbers) == 3:
+        chat_id, user_id, extra = numbers
+        if kind == "ban":
+            return AdminAction("ban", chat_id, user_id, message_id=extra or None)
+        return AdminAction("unban", chat_id, user_id, until=extra)
+    return None
 
 
 def ban_button(chat_id: int, user_id: int, message_id: int | None = None, label: str = BAN_LABEL) -> InlineKeyboardButton:
@@ -82,11 +99,26 @@ def view_button(chat_id: int, message_id: int) -> InlineKeyboardButton:
     return InlineKeyboardButton(VIEW_LABEL, callback_data=view_data(chat_id, message_id))
 
 
+def person_keyboard(chat_id: int, user_id: int, view: InlineKeyboardButton | None = None) -> InlineKeyboardMarkup:
+    """警告上针对个人的按钮：看原文、封禁一行，加入白名单另起一行（三个挤在一行，手机上文字显示不全）。"""
+    first_row = [view] if view is not None else []
+    first_row.append(ban_button(chat_id, user_id))
+    trust = InlineKeyboardButton(TRUST_LABEL, callback_data=trust_data(chat_id, user_id))
+    return InlineKeyboardMarkup([first_row, [trust]])
+
+
 def warning_keyboard(chat_id: int, message_id: int, user_id: int | None) -> InlineKeyboardMarkup:
-    """删掉消息之后的警告：看原文；能处罚到个人（`user_id` 不为 None）时再加封禁。"""
-    row = [view_button(chat_id, message_id)]
-    if user_id is not None:
-        row.append(ban_button(chat_id, user_id))
+    """删掉消息之后的警告：看原文；能处罚到个人（`user_id` 不为 None）时再加封禁和加入白名单。"""
+    view = view_button(chat_id, message_id)
+    if user_id is None:
+        return InlineKeyboardMarkup([[view]])
+    return person_keyboard(chat_id, user_id, view)
+
+
+def trusted_keyboard(chat_id: int, user_id: int, view: InlineKeyboardButton | None = None) -> InlineKeyboardMarkup:
+    """已加入白名单：可以移出白名单（点错时撤销）；警告上原有的「原文」留着。"""
+    row = [view] if view is not None else []
+    row.append(InlineKeyboardButton(UNTRUST_LABEL, callback_data=untrust_data(chat_id, user_id)))
     return InlineKeyboardMarkup([row])
 
 
@@ -118,11 +150,11 @@ def offered(markup: InlineKeyboardMarkup | None, data: str | None) -> bool:
     return any(button.callback_data == data for row in markup.inline_keyboard for button in row)
 
 
-def without_button(markup: InlineKeyboardMarkup | None, data: str) -> InlineKeyboardMarkup | None:
-    """去掉回调数据为 `data` 的按钮，其余按钮（例如「查看消息」）保留；一个不剩时返回 None。"""
+def without_button(markup: InlineKeyboardMarkup | None, *datas: str) -> InlineKeyboardMarkup | None:
+    """去掉回调数据在 `datas` 里的按钮，其余按钮（例如「查看消息」）保留；一个不剩时返回 None。"""
     if markup is None:
         return None
-    rows = [[button for button in row if button.callback_data != data] for row in markup.inline_keyboard]
+    rows = [[button for button in row if button.callback_data not in datas] for row in markup.inline_keyboard]
     rows = [row for row in rows if row]
     return InlineKeyboardMarkup(rows) if rows else None
 
@@ -184,3 +216,13 @@ def dm_already_banned_line(deleted: bool, basic_group: bool = False) -> str:
 
 def unbanned_line(admin_html: str) -> str:
     return f"✅ {admin_html} 已解除封禁，对方可以重新加入群组。"
+
+
+def trusted_line(admin_html: str) -> str:
+    """警告上按了加入白名单：接在警告后面。"""
+    return f"✅ 已被 {admin_html} 加入白名单，之后不再检测对方的消息。"
+
+
+def untrusted_line(admin_html: str) -> str:
+    """按了移出白名单：接在警告后面。"""
+    return f"↩️ 已被 {admin_html} 移出白名单，之后照常检测。"
