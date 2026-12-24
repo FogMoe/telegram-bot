@@ -220,6 +220,10 @@ def test_enough_correct_answers_in_a_row_unmute(tasks):
 
     assert bot.restricted == [USER_ID]
     assert query.answers == [views.PASSED_ALERT]
+    (text, kwargs), = query.edits
+    (button,), = kwargs["reply_markup"].inline_keyboard  # 只留管理员封禁
+    assert text == views.PASSED_TEXT
+    assert button.callback_data == admin_ban_views.ban_data(CHAT_ID, USER_ID)
     assert tasks.rows == {} and verify_game.GAMES.get(CHAT_ID, USER_ID, 2) is None
 
 
